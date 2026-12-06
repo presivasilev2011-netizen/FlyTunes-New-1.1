@@ -10,9 +10,9 @@
     <application
         android:name=".FlyTunesApp"
         android:allowBackup="true"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@android:drawable/sym_def_app_icon"
         android:label="FlyTunes"
-        android:roundIcon="@drawable/ic_launcher"
+        android:roundIcon="@android:drawable/sym_def_app_icon"
         android:supportsRtl="true"
         android:theme="@style/Theme.FlyTunes">
 
