@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "415224671472",
+    "project_id": "flytunes-e846f",
+    "storage_bucket": "flytunes-e846f.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:415224671472:android:9f7e9f9cfba2515b512635",
+        "android_client_info": {
+          "package_name": "com.flytunes.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "415224671472-e0uk847pghdngvp4vsktb0cqqojt54e5.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDh7PSvu3xcK_XUpr_UTB1CtfEn3GznA1M"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "415224671472-e0uk847pghdngvp4vsktb0cqqojt54e5.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
