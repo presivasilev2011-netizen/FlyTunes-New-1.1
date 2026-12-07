@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
@@ -57,20 +58,25 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.flytunes.app.data.AuthRepository
 import com.flytunes.app.data.ContentFilter
 import com.flytunes.app.data.LibraryRepository
 import com.flytunes.app.data.Playlist
@@ -81,21 +87,25 @@ import com.flytunes.app.overlay.FloatingWindowService
 import com.flytunes.app.player.MusicService
 import com.flytunes.app.player.PlaybackState
 import com.flytunes.app.player.PlayerController
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var library: LibraryRepository
-    private lateinit var profiles: ProfileRepository
+    private lateinit var auth: AuthRepository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         library = LibraryRepository(this)
-        profiles = ProfileRepository(this)
+        auth = AuthRepository()
         setContent {
             FlyTunesTheme {
                 FlyTunesApp(
                     library = library,
-                    profiles = profiles,
+                    auth = auth,
                     onStartFloating = ::startFloating,
                     onStopFloating = ::stopFloating,
                 )
@@ -129,14 +139,26 @@ fun FlyTunesTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-/** Shows the profile picker until a profile is opened, then the main screen for that profile. */
+/** Login screen, then profile picker, then the main screen for the chosen profile. */
 @Composable
 fun FlyTunesApp(
     library: LibraryRepository,
-    profiles: ProfileRepository,
+    auth: AuthRepository,
     onStartFloating: () -> Unit,
     onStopFloating: () -> Unit,
 ) {
+    val uid by auth.uid.collectAsState()
+    val currentUid = uid
+    if (currentUid == null) {
+        AuthScreen(auth)
+        return
+    }
+
+    val profiles = remember(currentUid) { ProfileRepository(currentUid) }
+    DisposableEffect(profiles) {
+        onDispose { profiles.close() }
+    }
+
     val allProfiles by profiles.profiles.collectAsState()
     var activeProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     val activeProfile = allProfiles.find { it.id == activeProfileId }
@@ -147,6 +169,7 @@ fun FlyTunesApp(
             onPick = { activeProfileId = it.id },
             onCreate = { profiles.addProfile(it) },
             onDelete = { profiles.deleteProfile(it.id) },
+            onLogOut = { auth.logOut() },
         )
     } else {
         MainScreen(
@@ -160,6 +183,133 @@ fun FlyTunesApp(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AuthScreen(auth: AuthRepository) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var isSignUp by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    val googleClient = remember {
+        GoogleSignIn.getClient(
+            context,
+            GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                .requestIdToken(context.getString(R.string.default_web_client_id))
+                .requestEmail()
+                .build()
+        )
+    }
+
+    val googleLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        try {
+            val account = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+                .getResult(ApiException::class.java)
+            val token = account.idToken
+            if (token == null) {
+                error = "Google sign-in failed. Try again."
+            } else {
+                busy = true
+                scope.launch {
+                    try {
+                        auth.signInWithGoogle(token)
+                    } catch (e: Exception) {
+                        error = e.message ?: "Google sign-in failed."
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        } catch (e: ApiException) {
+            error = "Google sign-in was cancelled or failed (code ${e.statusCode})."
+        }
+    }
+
+    Scaffold(
+        topBar = { TopAppBar(title = { Text("FlyTunes", fontWeight = FontWeight.Bold) }) },
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp)
+        ) {
+            Text(
+                if (isSignUp) "Create your account" else "Log in to your account",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(12.dp))
+
+            OutlinedTextField(
+                value = email,
+                onValueChange = { email = it },
+                label = { Text("Email") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (at least 6 characters)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+
+            Button(
+                enabled = !busy && email.isNotBlank() && password.isNotBlank(),
+                onClick = {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        try {
+                            if (isSignUp) auth.signUp(email.trim(), password)
+                            else auth.logIn(email.trim(), password)
+                        } catch (e: Exception) {
+                            error = e.message ?: "Something went wrong."
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (isSignUp) "Sign up" else "Log in")
+            }
+            Spacer(Modifier.height(8.dp))
+
+            OutlinedButton(
+                enabled = !busy,
+                onClick = { googleLauncher.launch(googleClient.signInIntent) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Continue with Google")
+            }
+            Spacer(Modifier.height(4.dp))
+
+            TextButton(onClick = {
+                isSignUp = !isSignUp
+                error = null
+            }) {
+                Text(if (isSignUp) "Already have an account? Log in" else "No account? Sign up")
+            }
+
+            error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
@@ -167,12 +317,18 @@ fun ProfileScreen(
     onPick: (Profile) -> Unit,
     onCreate: (String) -> Unit,
     onDelete: (Profile) -> Unit,
+    onLogOut: () -> Unit,
 ) {
     var creating by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<Profile?>(null) }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("FlyTunes", fontWeight = FontWeight.Bold) }) },
+        topBar = {
+            TopAppBar(
+                title = { Text("FlyTunes", fontWeight = FontWeight.Bold) },
+                actions = { TextButton(onClick = onLogOut) { Text("Log out") } },
+            )
+        },
     ) { padding ->
         Column(
             Modifier
@@ -256,7 +412,7 @@ fun MainScreen(
 
     var message by remember { mutableStateOf<String?>(null) }
     var floating by remember { mutableStateOf(FloatingWindowService.isRunning) }
-    var addingUri by remember { mutableStateOf<String?>(null) }
+    var addingFile by remember { mutableStateOf<String?>(null) }
     var creatingPlaylist by remember { mutableStateOf(false) }
     var pendingDeletePlaylist by remember { mutableStateOf<Playlist?>(null) }
 
@@ -311,9 +467,17 @@ fun MainScreen(
             }
 
             if (openPlaylist != null) {
-                // Playlist detail: only this playlist's tracks
-                val tracks = openPlaylist.trackUris.mapNotNull { uri -> playable.find { it.uri == uri } }
-                if (tracks.isEmpty()) {
+                // Playlist detail: songs are matched by file name on this phone
+                val tracks = openPlaylist.tracks.mapNotNull { name -> playable.find { it.fileName == name } }
+                val missing = openPlaylist.tracks.count { name -> playable.none { it.fileName == name } }
+                if (missing > 0) {
+                    Text(
+                        "$missing song(s) are not on this phone yet. Upload the same files in Library to add them back.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+                if (tracks.isEmpty() && missing == 0) {
                     Text(
                         "This playlist is empty. Go to Library and tap + Playlist on a song.",
                         modifier = Modifier.padding(16.dp),
@@ -326,7 +490,7 @@ fun MainScreen(
                             isCurrent = playback.track?.uri == track.uri,
                             onClick = { playList(context, tracks, tracks.indexOf(track)) },
                         ) {
-                            IconButton(onClick = { profiles.removeTrack(openPlaylist.id, track.uri) }) {
+                            IconButton(onClick = { profiles.removeTrack(openPlaylist.id, track.fileName) }) {
                                 Icon(Icons.Filled.Close, contentDescription = "Remove from playlist")
                             }
                         }
@@ -354,7 +518,7 @@ fun MainScreen(
                             ListItem(
                                 modifier = Modifier.clickable { openPlaylistId = pl.id },
                                 headlineContent = { Text(pl.name) },
-                                supportingContent = { Text("${pl.trackUris.size} track(s)") },
+                                supportingContent = { Text("${pl.tracks.size} track(s)") },
                                 trailingContent = {
                                     IconButton(onClick = { pendingDeletePlaylist = pl }) {
                                         Icon(Icons.Filled.Delete, contentDescription = "Delete playlist")
@@ -404,7 +568,7 @@ fun MainScreen(
                                 isCurrent = playback.track?.uri == track.uri,
                                 onClick = { playList(context, playable, playable.indexOf(track)) },
                             ) {
-                                TextButton(onClick = { addingUri = track.uri }) { Text("+ Playlist") }
+                                TextButton(onClick = { addingFile = track.fileName }) { Text("+ Playlist") }
                                 IconButton(onClick = {
                                     library.remove(track.uri)
                                     message = "Removed ${track.title} from FlyTunes."
@@ -442,9 +606,9 @@ fun MainScreen(
         )
     }
 
-    addingUri?.let { uri ->
+    addingFile?.let { fileName ->
         AlertDialog(
-            onDismissRequest = { addingUri = null },
+            onDismissRequest = { addingFile = null },
             title = { Text("Add to playlist") },
             text = {
                 Column {
@@ -453,8 +617,8 @@ fun MainScreen(
                     }
                     myPlaylists.forEach { pl ->
                         TextButton(onClick = {
-                            profiles.addTrack(pl.id, uri)
-                            addingUri = null
+                            profiles.addTrack(pl.id, fileName)
+                            addingFile = null
                             message = "Added to ${pl.name}."
                         }) {
                             Text(pl.name)
@@ -462,7 +626,7 @@ fun MainScreen(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { addingUri = null }) { Text("Close") } },
+            confirmButton = { TextButton(onClick = { addingFile = null }) { Text("Close") } },
         )
     }
 }

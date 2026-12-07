@@ -1,127 +1,101 @@
 package com.flytunes.app.data
 
-import android.content.Context
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONArray
-import org.json.JSONObject
-import java.util.UUID
 
 data class Profile(val id: String, val name: String)
 
-/** A playlist belongs to exactly one profile. trackUris point at tracks in the shared library. */
+/**
+ * A playlist belongs to one profile.
+ * [tracks] holds file names of songs. Songs are matched by file name on this phone,
+ * so after a reinstall you only need to pick the same files again.
+ */
 data class Playlist(
     val id: String,
     val profileId: String,
     val name: String,
-    val trackUris: List<String>,
+    val tracks: List<String>,
 )
 
-/** Stores profiles and their playlists. */
-class ProfileRepository(context: Context) {
+/**
+ * Profiles and playlists for the logged-in user, stored in Firestore under users/{uid}.
+ * Firestore keeps a local cache, so the lists also work offline.
+ */
+class ProfileRepository(uid: String) {
 
-    companion object {
-        private const val KEY_PROFILES = "profiles"
-        private const val KEY_PLAYLISTS = "playlists"
-    }
+    private val db = FirebaseFirestore.getInstance()
+    private val userDoc = db.collection("users").document(uid)
+    private val profilesRef = userDoc.collection("profiles")
+    private val playlistsRef = userDoc.collection("playlists")
 
-    private val prefs = context.getSharedPreferences("flytunes_profiles", Context.MODE_PRIVATE)
-
-    private val _profiles = MutableStateFlow(loadProfiles())
+    private val _profiles = MutableStateFlow<List<Profile>>(emptyList())
     val profiles: StateFlow<List<Profile>> = _profiles.asStateFlow()
 
-    private val _playlists = MutableStateFlow(loadPlaylists())
+    private val _playlists = MutableStateFlow<List<Playlist>>(emptyList())
     val playlists: StateFlow<List<Playlist>> = _playlists.asStateFlow()
 
+    private val listeners = mutableListOf<ListenerRegistration>()
+
+    init {
+        listeners += profilesRef.addSnapshotListener { snap, _ ->
+            _profiles.value = snap?.documents?.map { d ->
+                Profile(d.id, d.getString("name") ?: "")
+            } ?: emptyList()
+        }
+        listeners += playlistsRef.addSnapshotListener { snap, _ ->
+            _playlists.value = snap?.documents?.map { d ->
+                Playlist(
+                    id = d.id,
+                    profileId = d.getString("profileId") ?: "",
+                    name = d.getString("name") ?: "",
+                    tracks = (d.get("tracks") as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+                )
+            } ?: emptyList()
+        }
+    }
+
+    fun close() {
+        listeners.forEach { it.remove() }
+        listeners.clear()
+    }
+
     fun addProfile(name: String) {
-        val updated = _profiles.value + Profile(UUID.randomUUID().toString(), name.trim())
-        _profiles.value = updated
-        saveProfiles(updated)
+        profilesRef.add(mapOf("name" to name.trim()))
     }
 
     /** Deleting a profile also deletes its playlists. */
     fun deleteProfile(id: String) {
-        val updatedProfiles = _profiles.value.filterNot { it.id == id }
-        _profiles.value = updatedProfiles
-        saveProfiles(updatedProfiles)
-
-        val updatedPlaylists = _playlists.value.filterNot { it.profileId == id }
-        _playlists.value = updatedPlaylists
-        savePlaylists(updatedPlaylists)
+        val batch = db.batch()
+        batch.delete(profilesRef.document(id))
+        _playlists.value.filter { it.profileId == id }.forEach {
+            batch.delete(playlistsRef.document(it.id))
+        }
+        batch.commit()
     }
 
     fun addPlaylist(profileId: String, name: String) {
-        val updated = _playlists.value + Playlist(
-            UUID.randomUUID().toString(), profileId, name.trim(), emptyList()
+        playlistsRef.add(
+            mapOf(
+                "profileId" to profileId,
+                "name" to name.trim(),
+                "tracks" to emptyList<String>(),
+            )
         )
-        _playlists.value = updated
-        savePlaylists(updated)
     }
 
     fun deletePlaylist(id: String) {
-        val updated = _playlists.value.filterNot { it.id == id }
-        _playlists.value = updated
-        savePlaylists(updated)
+        playlistsRef.document(id).delete()
     }
 
-    fun addTrack(playlistId: String, uri: String) {
-        val updated = _playlists.value.map {
-            if (it.id == playlistId && uri !in it.trackUris) it.copy(trackUris = it.trackUris + uri) else it
-        }
-        _playlists.value = updated
-        savePlaylists(updated)
+    fun addTrack(playlistId: String, fileName: String) {
+        playlistsRef.document(playlistId).update("tracks", FieldValue.arrayUnion(fileName))
     }
 
-    fun removeTrack(playlistId: String, uri: String) {
-        val updated = _playlists.value.map {
-            if (it.id == playlistId) it.copy(trackUris = it.trackUris - uri) else it
-        }
-        _playlists.value = updated
-        savePlaylists(updated)
-    }
-
-    private fun loadProfiles(): List<Profile> {
-        val arr = JSONArray(prefs.getString(KEY_PROFILES, "[]") ?: "[]")
-        return List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            Profile(o.getString("id"), o.getString("name"))
-        }
-    }
-
-    private fun saveProfiles(list: List<Profile>) {
-        val arr = JSONArray()
-        list.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name)) }
-        prefs.edit().putString(KEY_PROFILES, arr.toString()).apply()
-    }
-
-    private fun loadPlaylists(): List<Playlist> {
-        val arr = JSONArray(prefs.getString(KEY_PLAYLISTS, "[]") ?: "[]")
-        return List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            val tracks = o.getJSONArray("tracks")
-            Playlist(
-                id = o.getString("id"),
-                profileId = o.getString("profileId"),
-                name = o.getString("name"),
-                trackUris = List(tracks.length()) { tracks.getString(it) },
-            )
-        }
-    }
-
-    private fun savePlaylists(list: List<Playlist>) {
-        val arr = JSONArray()
-        list.forEach { p ->
-            val tracks = JSONArray()
-            p.trackUris.forEach { tracks.put(it) }
-            arr.put(
-                JSONObject()
-                    .put("id", p.id)
-                    .put("profileId", p.profileId)
-                    .put("name", p.name)
-                    .put("tracks", tracks)
-            )
-        }
-        prefs.edit().putString(KEY_PLAYLISTS, arr.toString()).apply()
+    fun removeTrack(playlistId: String, fileName: String) {
+        playlistsRef.document(playlistId).update("tracks", FieldValue.arrayRemove(fileName))
     }
 }
