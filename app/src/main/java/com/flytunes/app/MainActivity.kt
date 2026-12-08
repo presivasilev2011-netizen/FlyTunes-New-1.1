@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -40,12 +42,16 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -57,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -78,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.flytunes.app.data.AuthRepository
 import com.flytunes.app.data.ContentFilter
+import com.flytunes.app.data.CoverStore
 import com.flytunes.app.data.LibraryRepository
 import com.flytunes.app.data.Playlist
 import com.flytunes.app.data.Profile
@@ -177,6 +185,7 @@ fun FlyTunesApp(
             library = library,
             profiles = profiles,
             onSwitchProfile = { activeProfileId = null },
+            onLogOut = { auth.logOut() },
             onStartFloating = onStartFloating,
             onStopFloating = onStopFloating,
         )
@@ -395,10 +404,13 @@ fun MainScreen(
     library: LibraryRepository,
     profiles: ProfileRepository,
     onSwitchProfile: () -> Unit,
+    onLogOut: () -> Unit,
     onStartFloating: () -> Unit,
     onStopFloating: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
     val allTracks by library.tracks.collectAsState()
     val allPlaylists by profiles.playlists.collectAsState()
     val playback by PlayerController.state.collectAsState()
@@ -406,9 +418,15 @@ fun MainScreen(
     val myPlaylists = allPlaylists.filter { it.profileId == profile.id }
     val playable = allTracks.filter { ContentFilter.isAllowed(it) }
 
-    var tab by rememberSaveable { mutableStateOf(0) }
+    var tab by rememberSaveable { mutableStateOf(0) } // 0 = Songs, 1 = Playlists
     var openPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     val openPlaylist = myPlaylists.find { it.id == openPlaylistId }
+
+    var showNowPlaying by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showProfileDialog by remember { mutableStateOf(false) }
+    var coverVersion by remember { mutableStateOf(0) }
+    var coverTarget by remember { mutableStateOf<Track?>(null) }
 
     var message by remember { mutableStateOf<String?>(null) }
     var floating by remember { mutableStateOf(FloatingWindowService.isRunning) }
@@ -434,153 +452,266 @@ fun MainScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            if (openPlaylist != null) {
-                TopAppBar(
-                    title = { Text(openPlaylist.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    navigationIcon = {
-                        IconButton(onClick = { openPlaylistId = null }) {
-                            Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
-                        }
+    val coverPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val target = coverTarget
+        if (uri != null && target != null) {
+            CoverStore.setCustom(context, target.fileName, uri)
+            coverVersion++
+            message = "Cover updated."
+        }
+        coverTarget = null
+    }
+
+    BackHandler(enabled = showNowPlaying || showSettings) {
+        if (showNowPlaying) showNowPlaying = false else showSettings = false
+    }
+
+    if (showSettings) {
+        SettingsScreen(
+            onBack = { showSettings = false },
+            onRemoveAllCovers = {
+                CoverStore.removeAll(context)
+                coverVersion++
+                message = "All custom covers removed."
+            },
+        )
+        return
+    }
+
+    if (showNowPlaying && playback.track != null) {
+        NowPlayingScreen(
+            state = playback,
+            coverVersion = coverVersion,
+            onBack = { showNowPlaying = false },
+            onChangeCover = { track ->
+                coverTarget = track
+                coverPicker.launch(arrayOf("image/*"))
+            },
+            onRemoveCover = { track ->
+                CoverStore.remove(context, track.fileName)
+                coverVersion++
+            },
+        )
+        return
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet {
+                Text(
+                    "FlyTunes",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(16.dp),
+                )
+                NavigationDrawerItem(
+                    label = { Text("Settings") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        showSettings = true
                     },
                 )
-            } else {
-                TopAppBar(
-                    title = { Text("${profile.name}'s FlyTunes", fontWeight = FontWeight.Bold) },
-                    actions = {
-                        TextButton(onClick = onSwitchProfile) { Text("Switch") }
+                NavigationDrawerItem(
+                    label = { Text("Switch profile") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onSwitchProfile()
+                    },
+                )
+                NavigationDrawerItem(
+                    label = { Text("Log out") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onLogOut()
                     },
                 )
             }
         },
-        bottomBar = { NowPlayingBar(playback) },
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            message?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-
-            if (openPlaylist != null) {
-                // Playlist detail: songs are matched by file name on this phone
-                val tracks = openPlaylist.tracks.mapNotNull { name -> playable.find { it.fileName == name } }
-                val missing = openPlaylist.tracks.count { name -> playable.none { it.fileName == name } }
-                if (missing > 0) {
-                    Text(
-                        "$missing song(s) are not on this phone yet. Upload the same files in Library to add them back.",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
-                if (tracks.isEmpty() && missing == 0) {
-                    Text(
-                        "This playlist is empty. Go to Library and tap + Playlist on a song.",
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
-                LazyColumn(Modifier.weight(1f)) {
-                    items(tracks, key = { it.uri }) { track ->
-                        TrackRow(
-                            track = track,
-                            isCurrent = playback.track?.uri == track.uri,
-                            onClick = { playList(context, tracks, tracks.indexOf(track)) },
-                        ) {
-                            IconButton(onClick = { profiles.removeTrack(openPlaylist.id, track.fileName) }) {
-                                Icon(Icons.Filled.Close, contentDescription = "Remove from playlist")
+    ) {
+        Scaffold(
+            topBar = {
+                if (openPlaylist != null) {
+                    TopAppBar(
+                        title = { Text(openPlaylist.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        navigationIcon = {
+                            IconButton(onClick = { openPlaylistId = null }) {
+                                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
                             }
-                        }
-                    }
-                }
-            } else {
-                TabRow(selectedTabIndex = tab) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Playlists") })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Library") })
-                }
-
-                if (tab == 0) {
-                    Row(Modifier.padding(12.dp)) {
-                        Button(onClick = { creatingPlaylist = true }) {
-                            Icon(Icons.Filled.Add, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("New playlist")
-                        }
-                    }
-                    if (myPlaylists.isEmpty()) {
-                        Text("No playlists yet for ${profile.name}.", modifier = Modifier.padding(16.dp))
-                    }
-                    LazyColumn(Modifier.weight(1f)) {
-                        items(myPlaylists, key = { it.id }) { pl ->
-                            ListItem(
-                                modifier = Modifier.clickable { openPlaylistId = pl.id },
-                                headlineContent = { Text(pl.name) },
-                                supportingContent = { Text("${pl.tracks.size} track(s)") },
-                                trailingContent = {
-                                    IconButton(onClick = { pendingDeletePlaylist = pl }) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete playlist")
-                                    }
-                                },
-                            )
-                        }
-                    }
+                        },
+                    )
                 } else {
-                    Row(
-                        Modifier.padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(onClick = { picker.launch(arrayOf("audio/*")) }) {
-                            Icon(Icons.Filled.Add, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Upload music")
-                        }
-                        OutlinedButton(onClick = {
-                            if (floating) {
-                                onStopFloating()
-                                floating = false
-                            } else {
-                                onStartFloating()
-                                floating = Settings.canDrawOverlays(context)
+                    TopAppBar(
+                        title = { Text("${profile.name}'s FlyTunes", fontWeight = FontWeight.Bold) },
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Filled.Menu, contentDescription = "Menu")
                             }
-                        }) {
-                            Text(if (floating) "Close float" else "Float window")
-                        }
-                    }
-                    Text(
-                        "NSFW and 18+ tracks are blocked on upload and never play.",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        },
+                        actions = {
+                            IconButton(onClick = { showProfileDialog = true }) {
+                                Icon(Icons.Filled.Person, contentDescription = "Profile")
+                            }
+                        },
                     )
-                    if (playable.isEmpty()) {
+                }
+            },
+            bottomBar = {
+                NowPlayingBar(state = playback, onOpen = { showNowPlaying = true })
+            },
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                message?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+
+                if (openPlaylist != null) {
+                    // Playlist detail: songs are matched by file name on this phone
+                    val tracks = openPlaylist.tracks.mapNotNull { name -> playable.find { it.fileName == name } }
+                    val missing = openPlaylist.tracks.count { name -> playable.none { it.fileName == name } }
+                    if (missing > 0) {
                         Text(
-                            "No music yet. Tap Upload music and pick audio files from your phone.",
+                            "$missing song(s) are not on this phone yet. Upload the same files in Songs to add them back.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                    if (tracks.isEmpty() && missing == 0) {
+                        Text(
+                            "This playlist is empty. Go to Songs and tap + Playlist on a song.",
                             modifier = Modifier.padding(16.dp),
                         )
                     }
                     LazyColumn(Modifier.weight(1f)) {
-                        items(playable, key = { it.uri }) { track ->
+                        items(tracks, key = { it.uri }) { track ->
                             TrackRow(
                                 track = track,
                                 isCurrent = playback.track?.uri == track.uri,
-                                onClick = { playList(context, playable, playable.indexOf(track)) },
+                                coverVersion = coverVersion,
+                                onClick = { playList(context, tracks, tracks.indexOf(track)) },
                             ) {
-                                TextButton(onClick = { addingFile = track.fileName }) { Text("+ Playlist") }
-                                IconButton(onClick = {
-                                    library.remove(track.uri)
-                                    message = "Removed ${track.title} from FlyTunes."
-                                }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Remove from library")
+                                IconButton(onClick = { profiles.removeTrack(openPlaylist.id, track.fileName) }) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Remove from playlist")
                                 }
+                            }
+                        }
+                    }
+                } else {
+                    TabRow(selectedTabIndex = tab) {
+                        Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Songs") })
+                        Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Playlists") })
+                    }
+
+                    if (tab == 0) {
+                        Row(
+                            Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(onClick = { picker.launch(arrayOf("audio/*")) }) {
+                                Icon(Icons.Filled.Add, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Upload music")
+                            }
+                            OutlinedButton(onClick = {
+                                if (floating) {
+                                    onStopFloating()
+                                    floating = false
+                                } else {
+                                    onStartFloating()
+                                    floating = Settings.canDrawOverlays(context)
+                                }
+                            }) {
+                                Text(if (floating) "Close float" else "Float window")
+                            }
+                        }
+                        Text(
+                            "NSFW and 18+ tracks are blocked on upload and never play.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        if (playable.isEmpty()) {
+                            Text(
+                                "No music yet. Tap Upload music and pick audio files from your phone.",
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                        LazyColumn(Modifier.weight(1f)) {
+                            items(playable, key = { it.uri }) { track ->
+                                TrackRow(
+                                    track = track,
+                                    isCurrent = playback.track?.uri == track.uri,
+                                    coverVersion = coverVersion,
+                                    onClick = { playList(context, playable, playable.indexOf(track)) },
+                                ) {
+                                    TextButton(onClick = { addingFile = track.fileName }) { Text("+ Playlist") }
+                                    IconButton(onClick = {
+                                        library.remove(track.uri)
+                                        message = "Removed ${track.title} from FlyTunes."
+                                    }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Remove from library")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(Modifier.padding(12.dp)) {
+                            Button(onClick = { creatingPlaylist = true }) {
+                                Icon(Icons.Filled.Add, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("New playlist")
+                            }
+                        }
+                        if (myPlaylists.isEmpty()) {
+                            Text("No playlists yet for ${profile.name}.", modifier = Modifier.padding(16.dp))
+                        }
+                        LazyColumn(Modifier.weight(1f)) {
+                            items(myPlaylists, key = { it.id }) { pl ->
+                                ListItem(
+                                    modifier = Modifier.clickable { openPlaylistId = pl.id },
+                                    headlineContent = { Text(pl.name) },
+                                    supportingContent = { Text("${pl.tracks.size} track(s)") },
+                                    trailingContent = {
+                                        IconButton(onClick = { pendingDeletePlaylist = pl }) {
+                                            Icon(Icons.Filled.Delete, contentDescription = "Delete playlist")
+                                        }
+                                    },
+                                )
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showProfileDialog) {
+        AlertDialog(
+            onDismissRequest = { showProfileDialog = false },
+            title = { Text(profile.name) },
+            text = { Text("This is your profile. Your playlists belong only to this profile.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showProfileDialog = false
+                    onSwitchProfile()
+                }) { Text("Switch profile") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showProfileDialog = false
+                    onLogOut()
+                }) { Text("Log out") }
+            },
+        )
     }
 
     if (creatingPlaylist) {
@@ -674,11 +805,13 @@ fun ConfirmDialog(text: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
 fun TrackRow(
     track: Track,
     isCurrent: Boolean,
+    coverVersion: Int,
     onClick: () -> Unit,
     trailing: @Composable () -> Unit,
 ) {
     ListItem(
         modifier = Modifier.clickable(onClick = onClick),
+        leadingContent = { CoverImage(track = track, size = 48.dp, version = coverVersion) },
         headlineContent = {
             Text(
                 track.title,
@@ -698,11 +831,14 @@ fun TrackRow(
 }
 
 @Composable
-fun NowPlayingBar(state: PlaybackState) {
+fun NowPlayingBar(state: PlaybackState, onOpen: () -> Unit) {
     val track = state.track ?: return
     val progress = if (state.durationMs > 0) state.positionMs.toFloat() / state.durationMs else 0f
 
-    Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
+    Surface(
+        tonalElevation = 3.dp,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen),
+    ) {
         Column(Modifier.fillMaxWidth().padding(12.dp)) {
             Text(
                 track.title,

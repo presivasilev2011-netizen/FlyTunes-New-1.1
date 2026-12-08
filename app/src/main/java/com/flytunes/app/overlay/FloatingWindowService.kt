@@ -82,7 +82,8 @@ class FloatingWindowService : Service() {
             addView(button("⏮") { PlayerController.previous() })
             addView(playButton)
             addView(button("⏭") { PlayerController.next() })
-            addView(button("✕") { stopSelf() })
+            addView(button("⚙") { openApp() })
+            addView(button("Exit") { stopSelf() })
         }
         root = view
 
@@ -140,6 +141,13 @@ class FloatingWindowService : Service() {
         }
 
     private fun px(value: Int): Int = (value * dp).toInt()
+
+    private fun openApp() {
+        startActivity(
+            Intent(this, com.flytunes.app.MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        )
+    }
 
     override fun onDestroy() {
         scope.cancel()
